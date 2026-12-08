@@ -61,6 +61,10 @@ CLEANUP_MARKER = "<!-- auto-merge-cleanup-done sha={sha} -->"
 CLEANUP_RE = re.compile(r"<!-- auto-merge-cleanup-done sha=(\w+) -->")
 # 変えていたら人が見る（ルール、設定、CI、依存）
 # 依存のファイルは、型（python-cli、web）のものをまとめて見る
+# Cloudflare Workers の設定（wrangler.*）は本番の設定そのもので、取り消しにくい変更
+# （Durable Object のクラスを消すと保存したデータが戻らない、
+# D1 などのつなぎの取り違え）を含むため人が見る。
+# 手元の開発だけで使う wrangler.dev.jsonc（Pages のプロジェクト）は含めない
 CAREFUL_NAMES = {
     "pyproject.toml",
     "uv.lock",
@@ -73,6 +77,9 @@ CAREFUL_NAMES = {
     ".npmrc",
     "CLAUDE.md",
     "AGENTS.md",
+    "wrangler.jsonc",
+    "wrangler.json",
+    "wrangler.toml",
 }
 
 
