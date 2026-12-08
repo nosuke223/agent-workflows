@@ -168,6 +168,18 @@ class CarefulFilesTest(unittest.TestCase):
         files = ["src/App.tsx", "package.json", "package-lock.json", "web/package.json", ".npmrc"]
         self.assertEqual(m.careful_files(files), files[1:])
 
+    def test_workers_config_files(self):
+        # Workers の本番の設定（下の階層の Worker のものも）は人が見る。手元用の wrangler.dev.jsonc は見ない
+        files = [
+            "wrangler.jsonc",
+            "wrangler.json",
+            "wrangler.toml",
+            "workers/backup/wrangler.jsonc",
+            "wrangler.dev.jsonc",
+            "worker/index.ts",
+        ]
+        self.assertEqual(m.careful_files(files), files[:4])
+
 
 class ChangedPathsTest(unittest.TestCase):
     def test_renamed_rule_file_is_careful(self):
