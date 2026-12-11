@@ -65,6 +65,8 @@ CLEANUP_RE = re.compile(r"<!-- auto-merge-cleanup-done sha=(\w+) -->")
 # （Durable Object のクラスを消すと保存したデータが戻らない、
 # D1 などのつなぎの取り違え）を含むため人が見る。
 # 手元の開発だけで使う wrangler.dev.jsonc（Pages のプロジェクト）は含めない
+# Fly.io の設定（fly.toml）と Dockerfile は、Machine の大きさや止まる決まり（＝費用）と、
+# 本番で動く中身を決め、マージで自動で本番に置かれるため人が見る
 CAREFUL_NAMES = {
     "pyproject.toml",
     "uv.lock",
@@ -80,7 +82,12 @@ CAREFUL_NAMES = {
     "wrangler.jsonc",
     "wrangler.json",
     "wrangler.toml",
+    "fly.toml",
+    "Dockerfile",
+    ".dockerignore",
 }
+# 置き先ごとに分けたもの（fly.staging.toml、Dockerfile.prod、prod.Dockerfile など）も見る
+CAREFUL_NAME_RE = re.compile(r"fly\..+\.toml|Dockerfile\..+|.+\.Dockerfile")
 
 
 def gh_api(path: str, paginate: bool = False):
@@ -304,6 +311,7 @@ def is_careful(path: str) -> bool:
         path.startswith(".github/")
         or ".claude" in parts[:-1]
         or name in CAREFUL_NAMES
+        or CAREFUL_NAME_RE.fullmatch(name) is not None
         or name.startswith(".env")
     )
 

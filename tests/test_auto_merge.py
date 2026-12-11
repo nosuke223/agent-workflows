@@ -180,6 +180,22 @@ class CarefulFilesTest(unittest.TestCase):
         ]
         self.assertEqual(m.careful_files(files), files[:4])
 
+    def test_fly_config_files(self):
+        # Fly.io に置くものの設定（下の階層のものも）は人が見る
+        files = [
+            "fly.toml",
+            "bench/fly/image/fly.toml",
+            "fly.staging.toml",
+            "server/Dockerfile",
+            "server/Dockerfile.prod",
+            "server/prod.Dockerfile",
+            "server/.dockerignore",
+            "bench/fly/server/app.ts",
+            "src/butterfly.toml",
+            "docs/Dockerfile-notes.md",
+        ]
+        self.assertEqual(m.careful_files(files), files[:7])
+
 
 class ChangedPathsTest(unittest.TestCase):
     def test_renamed_rule_file_is_careful(self):
