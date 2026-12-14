@@ -62,8 +62,8 @@ MARKER_RE = re.compile(
 # 以前の版は後片付けの前に「マージしました」と書いていたので、判定の印とは別にする
 CLEANUP_MARKER = "<!-- auto-merge-cleanup-done sha={sha} -->"
 CLEANUP_RE = re.compile(r"<!-- auto-merge-cleanup-done sha=(\w+) -->")
-# マージの後に、ワークフローを動かした記録（後片付けのやり直しで、二度動かさないため）。
-# 動かせなかったときも書く（何度も失敗のコメントを書かないため。所有者が手で動かす）
+# マージの後に、ワークフローを動かす記録（後片付けのやり直しで、二度動かさないため）。
+# 動かす前に書く。動かせなかったときも、やり直さない（所有者が手で動かす）
 DISPATCH_MARKER = "<!-- auto-merge-dispatched sha={sha} -->"
 DISPATCH_RE = re.compile(r"<!-- auto-merge-dispatched sha=(\w+) -->")
 # 変えていたら人が見る（ルール、設定、CI、依存）
@@ -501,10 +501,10 @@ def dispatch_after_merge(repo: str, pr: int, sha: str) -> bool:
     Actions のトークンでマージすると、main への push をきっかけにするワークフロー
     （本番に置く処理など）が動かない（GitHub の決まり。workflow_dispatch は例外）。
     そのため、ここで手で動かす。
-    呼び出し側に `actions: write` の権限が要る。動かしたら記録を書き、やり直しで二度動かさない。
-    動かせなかったら、PR にコメントして、エラーの注記を出す（所有者が手で動かす）。
-    済んだ（動かすものがない、記録を書いた）なら True。PR の記録を読めなければ False
-    （後片付けを止め、次の回の retry_unfinished がやり直す）。
+    呼び出し側に `actions: write` の権限が要る。動かす前に記録を書き、やり直しで二度動かさない。
+    動かせなかったら、PR にコメントして、エラーの注記を出す（所有者が手で動かす。やり直さない）。
+    済んだ（動かすものがない、記録を書いた）なら True。PR の記録を読めない、記録を書けないなら
+    False（動かさずに後片付けを止め、次の回の retry_unfinished がやり直す）。
     """
     entries = parse_dispatch(os.environ.get("DISPATCH_AFTER_MERGE"))
     if not entries:
@@ -526,31 +526,42 @@ def dispatch_after_merge(repo: str, pr: int, sha: str) -> bool:
     if not names:
         print(f"PR #{pr}: マージの後に動かすワークフローはない")
         return True
-    done, failed = [], []
+    # 先に記録を書き、書けたときだけ動かす（動かした後に記録を書けないと、やり直しで二度動かすため。
+    # 本番に置く処理を二度動かすより、まれに動かし損ねて所有者が手で動かすほうを選ぶ）
+    try:
+        comment(
+            repo,
+            pr,
+            "マージの後に、次のワークフローを動かします: "
+            + ", ".join(f"`{n}`" for n in names)
+            + "（動かせなかったものは、続けてコメントします）\n"
+            + DISPATCH_MARKER.format(sha=sha),
+        )
+    except subprocess.CalledProcessError as e:
+        print(f"PR #{pr}: マージの後に動かす記録を書けませんでした（次の回にやり直す）: {e.stderr}")
+        return False
+    failed = []
     for name in names:
         try:
             gh("workflow", "run", name, "-R", repo, "--ref", branch)
-            done.append(name)
+            print(f"PR #{pr}: マージの後に {name} を動かした")
         except subprocess.CalledProcessError as e:
-            failed.append((name, (e.stderr or "").strip() or f"終了コード {e.returncode}"))
-    lines = []
-    if done:
-        print(f"PR #{pr}: マージの後に動かした: {', '.join(done)}")
-        lines.append(
-            "マージの後に、次のワークフローを動かしました: " + ", ".join(f"`{n}`" for n in done)
-        )
-    for name, error in failed:
-        print(f"::error::PR #{pr}: マージの後に {name} を動かせませんでした: {error}")
-        lines += [
-            f"⚠️ マージの後に `{name}` を動かせませんでした（{error}）。手で動かしてください:",
-            "",
-            f"```\ngh workflow run {name} -R {repo} --ref {branch}\n```",
-        ]
-    try:
-        comment(repo, pr, "\n".join(lines) + "\n" + DISPATCH_MARKER.format(sha=sha))
-    except subprocess.CalledProcessError as e:
-        # 動かした後に記録を書けなかった。やり直すと二度動かすので、後片付けは続ける
-        print(f"::warning::PR #{pr}: マージの後に動かした記録を書けませんでした: {e.stderr}")
+            error = (e.stderr or "").strip() or f"終了コード {e.returncode}"
+            print(f"::error::PR #{pr}: マージの後に {name} を動かせませんでした: {error}")
+            failed.append((name, error))
+    if failed:
+        lines = []
+        for name, error in failed:
+            lines += [
+                f"⚠️ マージの後に `{name}` を動かせませんでした（{error}）。手で動かしてください:",
+                "",
+                f"```\ngh workflow run {name} -R {repo} --ref {branch}\n```",
+                "",
+            ]
+        try:
+            comment(repo, pr, "\n".join(lines).rstrip("\n"))
+        except subprocess.CalledProcessError as e:
+            print(f"::error::PR #{pr}: 動かせなかったことを PR に書けませんでした: {e.stderr}")
     return True
 
 
