@@ -17,6 +17,13 @@ inputs:
     description: 所有者（Issue を書き、承認する人）の GitHub アカウント。空なら、リポジトリの持ち主。組織のリポジトリでは、所有者のログイン名を入れる
     required: false
     default: ""
+  dispatch-after-merge:
+    description: >-
+      マージの後に手で動かす（workflow_dispatch）ワークフロー。1行に1つ、「ファイル名」か「ファイル名: パスの頭 パスの頭 ...」
+      （パスの頭があれば、PR がそこを変えたときだけ）。Actions のトークンのマージでは、main への push で動くワークフローが
+      動かないため（本番に置く処理など）。呼び出し側に actions: write の権限が要る。空なら何もしない
+    required: false
+    default: ""
   github-token:
     description: GitHub Actions のトークン（呼び出し側の github.token）
     required: true
@@ -31,4 +38,5 @@ runs:
         AGENT_ACCOUNT: ${{ inputs.agent-account }}
         OWNER_ACCOUNT: ${{ inputs.owner-account }}
         AUTO_MERGE: ${{ inputs.mode }}
+        DISPATCH_AFTER_MERGE: ${{ inputs.dispatch-after-merge }}
       run: python3 "$GITHUB_ACTION_PATH/auto_merge.py"

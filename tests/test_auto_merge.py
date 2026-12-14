@@ -687,6 +687,132 @@ class AfterMergeTest(unittest.TestCase):
             self.retry(**kwargs).assert_not_called()
 
 
+class DispatchAfterMergeTest(unittest.TestCase):
+    CONFIG = "# 本番に置く\ndeploy-table.yml: table/ src/sim/\n\nnotify.yml\n"
+
+    def run_dispatch(
+        self, config, files, comments=(), run_error=None, api_error=None, comment_error=None
+    ):
+        calls = []
+
+        def api(path, paginate=False):
+            if api_error:
+                raise subprocess.CalledProcessError(1, "gh", stderr=api_error)
+            if path.endswith("/comments"):
+                return list(comments)
+            if path.endswith("/files"):
+                return [{"filename": f} for f in files]
+            if path == "repos/o/r/pulls/7":
+                return {"base": {"ref": "main"}}
+            raise AssertionError(path)
+
+        def run(*args):
+            calls.append(args)
+            if run_error and args[2] == run_error:
+                raise subprocess.CalledProcessError(1, "gh", stderr="HTTP 403")
+
+        with (
+            mock.patch.dict(os.environ, {"DISPATCH_AFTER_MERGE": config}),
+            mock.patch.object(m, "gh_api", side_effect=api),
+            mock.patch.object(m, "gh", side_effect=run),
+            mock.patch.object(
+                m,
+                "comment",
+                side_effect=comment_error
+                and subprocess.CalledProcessError(1, "gh", stderr=comment_error),
+            ) as comment,
+        ):
+            done = m.dispatch_after_merge("o/r", 7, HEAD)
+        return done, calls, comment
+
+    def test_parse(self):
+        self.assertEqual(
+            m.parse_dispatch(self.CONFIG),
+            [("deploy-table.yml", ["table/", "src/sim/"]), ("notify.yml", [])],
+        )
+        self.assertEqual(m.parse_dispatch(None), [])
+
+    def test_dispatches_only_workflows_whose_paths_changed(self):
+        done, calls, comment = self.run_dispatch(self.CONFIG, ["src/ui/app.ts"])
+        self.assertTrue(done)
+        self.assertEqual(calls, [("workflow", "run", "notify.yml", "-R", "o/r", "--ref", "main")])
+        done, calls, comment = self.run_dispatch(self.CONFIG, ["table/server.ts"])
+        self.assertEqual([c[2] for c in calls], ["deploy-table.yml", "notify.yml"])
+        body = comment.call_args[0][2]
+        self.assertIn("`deploy-table.yml`", body)
+        self.assertIn(m.DISPATCH_MARKER.format(sha=HEAD), body)
+
+    def test_nothing_to_dispatch_writes_no_comment(self):
+        done, calls, comment = self.run_dispatch("deploy-table.yml: table/", ["README.md"])
+        self.assertTrue(done)
+        self.assertEqual(calls, [])
+        comment.assert_not_called()
+
+    def test_empty_config_reads_nothing(self):
+        with (
+            mock.patch.dict(os.environ, {"DISPATCH_AFTER_MERGE": ""}),
+            mock.patch.object(m, "gh_api", side_effect=AssertionError) as api,
+        ):
+            self.assertTrue(m.dispatch_after_merge("o/r", 7, HEAD))
+        api.assert_not_called()
+
+    def test_does_not_dispatch_twice(self):
+        record = {"user": {"login": m.ACTIONS_BOT}, "body": m.DISPATCH_MARKER.format(sha=HEAD)}
+        done, calls, comment = self.run_dispatch(self.CONFIG, ["table/a.ts"], [record])
+        self.assertTrue(done)
+        self.assertEqual(calls, [])
+        comment.assert_not_called()
+        # 人が書いた印は、記録として扱わない
+        fake = dict(record, user={"login": "agent"})
+        _, calls, _ = self.run_dispatch(self.CONFIG, ["table/a.ts"], [fake])
+        self.assertEqual(len(calls), 2)
+
+    def test_failed_dispatch_is_reported_with_the_command(self):
+        done, calls, comment = self.run_dispatch(
+            self.CONFIG, ["table/a.ts"], run_error="deploy-table.yml"
+        )
+        self.assertTrue(done)
+        self.assertEqual(comment.call_count, 2)
+        record, failure = (c[0][2] for c in comment.call_args_list)
+        self.assertIn(m.DISPATCH_MARKER.format(sha=HEAD), record)
+        self.assertIn("`notify.yml`", record)
+        self.assertIn("動かせませんでした", failure)
+        self.assertIn("gh workflow run deploy-table.yml -R o/r --ref main", failure)
+        self.assertNotIn("notify.yml", failure)
+
+    def test_record_is_written_before_dispatch(self):
+        # 記録を書けなければ動かさない（やり直しで二度動かさないため）
+        done, calls, comment = self.run_dispatch(self.CONFIG, ["table/a.ts"], comment_error="502")
+        self.assertFalse(done)
+        self.assertEqual(calls, [])
+        comment.assert_called_once()
+
+    def test_second_run_does_not_dispatch_again(self):
+        # 動かした後に後片付けが失敗しても、やり直しの回は、先に書いた記録を見て動かさない
+        _, calls, comment = self.run_dispatch(self.CONFIG, ["table/a.ts"])
+        self.assertEqual(len(calls), 2)
+        record = {"user": {"login": m.ACTIONS_BOT}, "body": comment.call_args_list[0][0][2]}
+        _, calls, _ = self.run_dispatch(self.CONFIG, ["table/a.ts"], [record])
+        self.assertEqual(calls, [])
+
+    def test_read_error_stops_cleanup_for_retry(self):
+        done, calls, comment = self.run_dispatch(self.CONFIG, [], api_error="502")
+        self.assertFalse(done)
+        self.assertEqual(calls, [])
+        comment.assert_not_called()
+
+    def test_cleanup_waits_for_dispatch(self):
+        with (
+            mock.patch.object(m, "dispatch_after_merge", return_value=False),
+            mock.patch.object(m, "close_issue") as close,
+            mock.patch.object(m, "delete_branch") as delete,
+        ):
+            self.assertFalse(m.finish_merged("o/r", 7, 3, "issue-3-x", HEAD, "on", "o/r"))
+            self.assertFalse(m.finish_dependency_merged("o/r", 9, "dependabot/x", HEAD, "o/r"))
+        close.assert_not_called()
+        delete.assert_not_called()
+
+
 class PrDetailTest(unittest.TestCase):
     def test_rereads_while_mergeable_is_being_computed(self):
         answers = [
