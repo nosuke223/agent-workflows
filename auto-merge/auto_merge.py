@@ -10,6 +10,9 @@
     OWNER_ACCOUNT  所有者の GitHub アカウント（空なら、リポジトリの持ち主。組織のリポジトリで使う）
     AUTO_MERGE     off: 何もしない / dry-run（未設定も同じ）: 判定の結果をコメントするだけ /
                    on: 条件を満たしたら承認してマージする
+    DISPATCH_AFTER_MERGE
+                   マージの後に手で動かす（workflow_dispatch）ワークフロー。1行に1つ、
+                   `<ファイル名>` か `<ファイル名>: <パスの頭> ...`（下の parse_dispatch）
 
 標準ライブラリと gh だけで動く。nosuke223/agent-workflows の auto-merge アクションから動かす
 （各プロジェクトは、このアクションを呼ぶだけ）。テストは tests/test_auto_merge.py。
@@ -59,6 +62,10 @@ MARKER_RE = re.compile(
 # 以前の版は後片付けの前に「マージしました」と書いていたので、判定の印とは別にする
 CLEANUP_MARKER = "<!-- auto-merge-cleanup-done sha={sha} -->"
 CLEANUP_RE = re.compile(r"<!-- auto-merge-cleanup-done sha=(\w+) -->")
+# マージの後に、ワークフローを動かした記録（後片付けのやり直しで、二度動かさないため）。
+# 動かせなかったときも書く（何度も失敗のコメントを書かないため。所有者が手で動かす）
+DISPATCH_MARKER = "<!-- auto-merge-dispatched sha={sha} -->"
+DISPATCH_RE = re.compile(r"<!-- auto-merge-dispatched sha=(\w+) -->")
 # 変えていたら人が見る（ルール、設定、CI、依存）
 # 依存のファイルは、型（python-cli、web）のものをまとめて見る
 # Cloudflare Workers の設定（wrangler.*）は本番の設定そのもので、取り消しにくい変更
@@ -440,10 +447,110 @@ def finish_dependency_merged(
 ) -> bool:
     """Dependabot の PR のマージの後片付け。ブランチを消し、済んだらコメントを書く（済んだ記録）。
     消せなければ書かず、次の回の retry_unfinished がやり直す。"""
+    if not dispatch_after_merge(repo, pr, sha):
+        return False
     if not delete_branch(repo, branch, sha, head_repo):
         print(f"PR #{pr}: ブランチを消せませんでした（次の回にやり直す）")
         return False
     comment(repo, pr, comment_body("ok", [], sha, "on") + "\n" + CLEANUP_MARKER.format(sha=sha))
+    return True
+
+
+def parse_dispatch(text: str | None) -> list[tuple[str, list[str]]]:
+    """DISPATCH_AFTER_MERGE を読む。1行に1つ、`<ファイル名>` か `<ファイル名>: <パスの頭> ...`。
+
+    パスの頭がなければ、マージのたびに動かす。あれば、PR の変えたファイルのどれかが、
+    そのどれかで始まるときだけ動かす（ワークフローの `on.push.paths` と同じものを書く）。
+    空の行と `#` で始まる行は飛ばす。
+    """
+    entries = []
+    for raw in (text or "").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        name, _, rest = line.partition(":")
+        name = name.strip()
+        if name:
+            entries.append((name, rest.split()))
+    return entries
+
+
+def workflows_to_dispatch(entries: list[tuple[str, list[str]]], paths: list[str]) -> list[str]:
+    """変えたファイル（paths）から、マージの後に動かすワークフローを選ぶ。"""
+    chosen = []
+    for name, prefixes in entries:
+        if not prefixes or any(p.startswith(prefix) for p in paths for prefix in prefixes):
+            if name not in chosen:
+                chosen.append(name)
+    return chosen
+
+
+def dispatched(comments: list, sha: str) -> bool:
+    """マージの後にワークフローを動かした記録（Actions のコメントの DISPATCH_MARKER）があるか。"""
+    for c in comments:
+        if (c.get("user") or {}).get("login") != ACTIONS_BOT:
+            continue
+        if any(m.group(1) == sha for m in DISPATCH_RE.finditer(c.get("body") or "")):
+            return True
+    return False
+
+
+def dispatch_after_merge(repo: str, pr: int, sha: str) -> bool:
+    """マージした PR の後に、DISPATCH_AFTER_MERGE のワークフローを、マージ先のブランチで動かす。
+
+    Actions のトークンでマージすると、main への push をきっかけにするワークフロー
+    （本番に置く処理など）が動かない（GitHub の決まり。workflow_dispatch は例外）。
+    そのため、ここで手で動かす。
+    呼び出し側に `actions: write` の権限が要る。動かしたら記録を書き、やり直しで二度動かさない。
+    動かせなかったら、PR にコメントして、エラーの注記を出す（所有者が手で動かす）。
+    済んだ（動かすものがない、記録を書いた）なら True。PR の記録を読めなければ False
+    （後片付けを止め、次の回の retry_unfinished がやり直す）。
+    """
+    entries = parse_dispatch(os.environ.get("DISPATCH_AFTER_MERGE"))
+    if not entries:
+        return True
+    try:
+        comments = gh_api(f"repos/{repo}/issues/{pr}/comments", paginate=True)
+        if dispatched(comments, sha):
+            return True
+        detail = gh_api(f"repos/{repo}/pulls/{pr}")
+        paths = changed_paths(gh_api(f"repos/{repo}/pulls/{pr}/files", paginate=True))
+    except subprocess.CalledProcessError as e:
+        print(
+            f"PR #{pr}: マージの後に動かすものを決められませんでした（次の回にやり直す）: "
+            f"{e.stderr}"
+        )
+        return False
+    branch = (detail.get("base") or {}).get("ref") or "main"
+    names = workflows_to_dispatch(entries, paths)
+    if not names:
+        print(f"PR #{pr}: マージの後に動かすワークフローはない")
+        return True
+    done, failed = [], []
+    for name in names:
+        try:
+            gh("workflow", "run", name, "-R", repo, "--ref", branch)
+            done.append(name)
+        except subprocess.CalledProcessError as e:
+            failed.append((name, (e.stderr or "").strip() or f"終了コード {e.returncode}"))
+    lines = []
+    if done:
+        print(f"PR #{pr}: マージの後に動かした: {', '.join(done)}")
+        lines.append(
+            "マージの後に、次のワークフローを動かしました: " + ", ".join(f"`{n}`" for n in done)
+        )
+    for name, error in failed:
+        print(f"::error::PR #{pr}: マージの後に {name} を動かせませんでした: {error}")
+        lines += [
+            f"⚠️ マージの後に `{name}` を動かせませんでした（{error}）。手で動かしてください:",
+            "",
+            f"```\ngh workflow run {name} -R {repo} --ref {branch}\n```",
+        ]
+    try:
+        comment(repo, pr, "\n".join(lines) + "\n" + DISPATCH_MARKER.format(sha=sha))
+    except subprocess.CalledProcessError as e:
+        # 動かした後に記録を書けなかった。やり直すと二度動かすので、後片付けは続ける
+        print(f"::warning::PR #{pr}: マージの後に動かした記録を書けませんでした: {e.stderr}")
     return True
 
 
@@ -712,7 +819,10 @@ def finish_merged(
 
     そのコメント（判定の印 verdict=ok mode=on）が、後片付けが済んだ記録になる。
     どれかが失敗したら書かず、次の回の retry_unfinished がやり直す。済んだら True。
+    先に、マージの後に動かすワークフロー（本番に置く処理など）を動かす（dispatch_after_merge）。
     """
+    if not dispatch_after_merge(repo, pr, sha):
+        return False
     try:
         close_issue(repo, issue)
     except subprocess.CalledProcessError as e:
