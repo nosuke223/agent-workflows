@@ -70,6 +70,27 @@ class DocsOnlyTest(unittest.TestCase):
     def test_markdown_outside_docs_may_be_part_of_the_app(self):
         self.assertEqual(self.pull_request({"src/pages/terms.md": "b"}), "false")
 
+    def test_markdown_in_the_places_the_project_added(self):
+        self.commit(
+            {".github/docs-paths": "# フォルダの README\r\n\nsrc/*/README.md\n  \nnotes/*.md"}
+        )
+        self.assertEqual(
+            self.pull_request({"src/machine/README.md": "b", "src/a/b/README.md": "b"}), "true"
+        )
+
+    def test_added_places_count_only_markdown(self):
+        self.commit({".github/docs-paths": "src/*"})
+        self.assertEqual(self.pull_request({"src/machine/run.ts": "b"}), "false")
+
+    def test_markdown_outside_the_added_places(self):
+        self.commit({".github/docs-paths": "src/*/README.md"})
+        self.assertEqual(self.pull_request({"src/pages/terms.md": "b"}), "false")
+
+    def test_changing_the_added_places_is_not_documents_only(self):
+        self.assertEqual(
+            self.pull_request({".github/docs-paths": "src/*", "src/pages/terms.md": "b"}), "false"
+        )
+
     def test_program_under_docs(self):
         self.assertEqual(self.pull_request({"docs/build.mjs": "b"}), "false")
 
